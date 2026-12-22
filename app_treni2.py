@@ -827,55 +827,6 @@ class Finestra(QMainWindow):
         )
 
 
-    def chiave_stazione(f):
-        # L'ID della stazione è preferibile al nome.
-        return str(f.get("id") or f.get("stazione", "")).strip().casefold()
-
-
-    # Impara le stazioni nuove, mantenendo quelle già presenti.
-    for f in fermate:
-        chiave = chiave_stazione(f)
-
-        if not chiave:
-            continue
-
-        if chiave not in self.stazioni_grafico:
-            self.stazioni_grafico[chiave] = len(self.ordine_stazioni)
-            self.ordine_stazioni.append(f.get("stazione", chiave))
-
-
-    def timestamp(valore):
-        try:
-            return float(valore) / 1000.0 if valore not in (None, "") else None
-        except (TypeError, ValueError):
-            return None
-
-
-    punti_prog = []
-    punti_eff = []
-
-    # IMPORTANTISSIMO: percorriamo le fermate nell'ordine ricevuto dall'API.
-    for f in fermate:
-        chiave = chiave_stazione(f)
-
-        if chiave not in self.stazioni_grafico:
-            continue
-
-        y = self.stazioni_grafico[chiave]
-
-        for campo, punti in (
-            ("arrivo_prog", punti_prog),
-            ("partenza_prog", punti_prog),
-            ("arrivo_eff", punti_eff),
-            ("partenza_eff", punti_eff),
-        ):
-            t = timestamp(f.get(campo))
-
-            if t is not None:
-                if campo.endswith("_prog"):
-                    punti_prog.append((t, y))
-                else:
-                    punti_eff.append((t, y))
 if __name__ == "__main__":
     app = QApplication(sys.argv)
 
