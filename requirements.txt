@@ -1,0 +1,5 @@
+requests
+numpy
+PyQt6
+pyqtgraph
+tzdata; sys_platform == "win32"
