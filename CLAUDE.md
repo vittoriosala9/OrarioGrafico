@@ -23,7 +23,7 @@ Python 3.12. Su Windows serve `tzdata` per `zoneinfo("Europe/Rome")`. Non ci son
 
 | File | Ruolo |
 |---|---|
-| `app_treni2.py` | Versione più recente (in sviluppo). Orario grafico **multi-treno** con asse Y condiviso tra treni. Le stazioni sono identificate dal nome normalizzato (idea non ancora implementata: usare l'`id` della stazione). |
+| `app_treni2.py` | Versione più recente (in sviluppo). Orario grafico del singolo treno + scheda *Orario linea* multi-treno (linee predefinite in `LINEE`). |
 | `app_treni.py` | Versione precedente: orario grafico di un solo treno (le stazioni sono indicizzate per posizione). |
 | `main.py` | Primo prototipo: GUI a due pannelli, parsing testuale di `cercaNumeroTreno`. Contiene riferimenti a variabili non definite (`dati` in `mostra_risultato`). |
 | `test.py`, `test2.py` | Script di prova delle due chiamate API. |
@@ -39,14 +39,23 @@ Campi di ogni fermata: `stazione`, `id`, `progressivo`, `tipoFermata` (`P` parte
 
 ## Architettura (`app_treni2.py`)
 
-- `RicercaTreno(QThread)`: esegue le due chiamate in background ed emette `risultato(dict)` con `identificativo`, `dati` (JSON grezzo) e `fermate` (normalizzate), oppure `errore(str)`.
-- `estrai_fermate()` sceglie un solo orario/ritardo per fermata in base a `tipoFermata`; `estrai_fermate2()` conserva arrivo e partenza separati, binari e soppressioni. Il thread usa `estrai_fermate2` per la GUI.
-- `OraAxis(pg.AxisItem)`: asse X che mostra i timestamp (in **secondi**) come `HH:MM` ora di Roma. I millisecondi dell'API vanno divisi per 1000 prima di disegnarli.
-- `Finestra(QMainWindow)`: schede *Grafico X/Y* (demo sin/cos), *Fermate* (tabella), *Grafico ritardi*, *Grafico orario*, *JSON* (risposta grezza).
-- Orario grafico multi-treno: `self.stazioni_grafico` (nome normalizzato → Y), `self.ordine_stazioni` e `self.treni_grafico` persistono tra ricerche; ogni nuovo treno aggiunge le proprie stazioni in coda e viene disegnato con un colore della palette (linea continua = programmato, tratteggiata = effettivo). Asse Y invertito.
+- `scarica_treno(session, numero)`: le due chiamate API per un treno; restituisce `numero`, `identificativo`, `dati` (JSON grezzo) e `fermate` (da `estrai_fermate2`). Solleva eccezione se il treno non esiste.
+- `RicercaTreno(QThread)`: un treno, segnali `risultato(dict)` / `errore(str)`.
+- `RicercaLinea(QThread)`: scarica in sequenza i treni di una linea ed emette `treno_pronto` per ognuno (il grafico si costruisce progressivamente), `treno_fallito` e `progresso`. Supporta `requestInterruption()` (usato in `closeEvent`).
+- `estrai_fermate2()` conserva arrivo e partenza separati, binari e soppressioni; `estrai_fermate()` è codice residuo non più usato.
+- `disegna_treno(grafico, fermate, posizione_y, colore, numero, ...)`: disegna la traccia di un treno (continua = programmato, tratteggiata = effettivo) con etichetta del numero. `posizione_y` è una funzione fermata → Y.
+- `OraAxis(pg.AxisItem)`: asse X in **secondi** mostrato come `HH:MM` ora di Roma, tacche su minuti/ore tonde, senza prefisso SI. I millisecondi dell'API vanno divisi per 1000 (`ms_a_secondi`).
+- `Finestra(QMainWindow)`: schede *Grafico X/Y* (demo), *Fermate*, *Grafico ritardi*, *Grafico orario* (solo il treno cercato, ridisegnato a ogni ricerca), *Orario linea*, *JSON*. A destra delle schede (`setCornerWidget`) un pulsante per ogni voce di `LINEE`: avvia `carica_linea()`.
+
+### Aggiungere una linea
+
+Aggiungere una voce a `LINEE` con `treni` (numeri da scaricare) e `stazioni` (lista ordinata di `(codice, nome)`, dall'alto verso il basso nel grafico). Le fermate sono abbinate tramite il **codice stazione** (`id` della fermata, es. `S01511`): le fermate non elencate vengono ignorate. Colore per parità del numero (`COLORE_PARI` / `COLORE_DISPARI`), che di norma corrisponde alla direzione.
+
+Carnate-Seregno (10254–10280): pari Carnate→Seregno, dispari Seregno→Carnate; stazioni Carnate Usmate `S01511`, Lesmo `S01501`, Macherio Sovico `S01500`, Seregno `S01318`.
 
 ## Problemi noti
 
-- `aggiorna_grafico_orario_old` e `estrai_fermate` sono codice residuo.
-- Nell'orario multi-treno le stazioni nuove vengono accodate in fondo all'asse Y: per treni con percorsi diversi l'ordine delle stazioni può non rispecchiare la geografia della linea.
+- `estrai_fermate` è codice residuo.
+- Sull'asse Y le stazioni sono equidistanti (indice), non in proporzione ai km.
+- `andamentoTreno` restituisce la corsa del giorno: gli orari effettivi ci sono solo per i treni già partiti.
 - L'API ViaggiaTreno non è documentata ufficialmente: i nomi dei campi possono cambiare.

@@ -193,7 +193,89 @@ def estrai_fermate2(dati):
 
     return risultato
 
+# Linee predefinite per l'orario grafico multi-treno.
+# Le stazioni sono elencate nell'ordine geografico della linea
+# (dall'alto verso il basso nel grafico) e identificate dal codice
+# ViaggiaTreno, più affidabile del nome.
+LINEE = {
+    "Carnate-Seregno": {
+        "treni": list(range(10254, 10281)),
+        "stazioni": [
+            ("S01511", "CARNATE USMATE"),
+            ("S01501", "LESMO"),
+            ("S01500", "MACHERIO SOVICO"),
+            ("S01318", "SEREGNO"),
+        ],
+    },
+}
+
+# Colori per direzione: numeri pari e dispari viaggiano
+# normalmente in direzioni opposte.
+COLORE_PARI = "#2878B5"
+COLORE_DISPARI = "#D9534F"
+
+# Spazio (pixel) riservato ai nomi delle stazioni sull'asse Y.
+LARGHEZZA_ASSE_STAZIONI = 150
+
+
+def scarica_treno(session, numero):
+    """Interroga ViaggiaTreno e restituisce i dati di un treno.
+
+    Esegue cercaNumeroTreno (per ricavare stazione di origine e
+    data della corsa) e poi andamentoTreno. Solleva un'eccezione
+    se il treno non viene trovato.
+    """
+    # 1. Identifica la corsa.
+    response = session.get(
+        f"{BASE_URL}/cercaNumeroTreno/{numero}",
+        headers=HEADERS,
+        timeout=15,
+    )
+    response.raise_for_status()
+
+    if not response.text.strip():
+        raise ValueError(f"Treno {numero} non trovato.")
+
+    identificativo = response.json()
+
+    codice_stazione = identificativo.get("codLocOrig")
+    timestamp = identificativo.get("millisDataPartenza")
+
+    if not codice_stazione or not timestamp:
+        raise ValueError(
+            "La risposta non contiene la stazione "
+            "di origine o il timestamp della corsa."
+        )
+
+    # 2. Recupera lo stato e le fermate.
+    response = session.get(
+        f"{BASE_URL}/andamentoTreno/"
+        f"{codice_stazione}/{numero}/{timestamp}",
+        headers=HEADERS,
+        timeout=15,
+    )
+    response.raise_for_status()
+
+    if not response.text.strip():
+        raise ValueError(f"Nessun andamento per il treno {numero}.")
+
+    dati = response.json()
+    fermate = estrai_fermate2(dati)
+
+    if not fermate:
+        raise ValueError("La risposta non contiene fermate.")
+
+    return {
+        "numero": str(numero),
+        "identificativo": identificativo,
+        "dati": dati,
+        "fermate": fermate,
+    }
+
+
 class RicercaTreno(QThread):
+    """Scarica un singolo treno senza bloccare la GUI."""
+
     risultato = pyqtSignal(dict)
     errore = pyqtSignal(str)
 
@@ -203,69 +285,142 @@ class RicercaTreno(QThread):
 
     def run(self):
         try:
-            session = requests.Session()
-
-            # 1. Identifica la corsa.
-            url_ricerca = (
-                f"{BASE_URL}/cercaNumeroTreno/{self.numero}"
+            self.risultato.emit(
+                scarica_treno(requests.Session(), self.numero)
             )
-
-            response = session.get(
-                url_ricerca,
-                headers=HEADERS,
-                timeout=15,
-            )
-            response.raise_for_status()
-
-            identificativo = response.json()
-
-            codice_stazione = identificativo.get("codLocOrig")
-            timestamp = identificativo.get("millisDataPartenza")
-
-            if not codice_stazione or not timestamp:
-                raise ValueError(
-                    "La risposta non contiene la stazione "
-                    "di origine o il timestamp della corsa."
-                )
-
-            # 2. Recupera lo stato e le fermate.
-            url_andamento = (
-                f"{BASE_URL}/andamentoTreno/"
-                f"{codice_stazione}/"
-                f"{self.numero}/"
-                f"{timestamp}"
-            )
-
-            response = session.get(
-                url_andamento,
-                headers=HEADERS,
-                timeout=15,
-            )
-            response.raise_for_status()
-
-            dati = response.json()
-            fermate = estrai_fermate(dati)
-            fermate2 = estrai_fermate2(dati)
-
-            if not fermate:
-                raise ValueError(
-                    "La risposta non contiene fermate."
-                )
-
-            self.risultato.emit({
-                "identificativo": identificativo,
-                "dati": dati,
-                "fermate": fermate2,
-            })
-
         except Exception as exc:
             self.errore.emit(str(exc))
+
+
+class RicercaLinea(QThread):
+    """Scarica in sequenza tutti i treni di una linea.
+
+    Ogni treno viene emesso appena disponibile, così il grafico
+    si costruisce progressivamente. Un treno non trovato non
+    interrompe la ricerca degli altri.
+    """
+
+    treno_pronto = pyqtSignal(dict)
+    treno_fallito = pyqtSignal(str, str)
+    progresso = pyqtSignal(int, int)
+
+    def __init__(self, numeri):
+        super().__init__()
+        self.numeri = [str(n) for n in numeri]
+
+    def run(self):
+        session = requests.Session()
+        totale = len(self.numeri)
+
+        for indice, numero in enumerate(self.numeri, start=1):
+            if self.isInterruptionRequested():
+                break
+
+            try:
+                self.treno_pronto.emit(scarica_treno(session, numero))
+            except Exception as exc:
+                self.treno_fallito.emit(numero, str(exc))
+
+            self.progresso.emit(indice, totale)
+
+
+def ms_a_secondi(valore):
+    """Converte un timestamp ViaggiaTreno (ms) in secondi."""
+    if valore is None or valore == "":
+        return None
+    try:
+        return float(valore) / 1000.0
+    except (TypeError, ValueError):
+        return None
+
+
+def disegna_treno(grafico, fermate, posizione_y, colore,
+                  numero, nome_prog=None, nome_eff=None):
+    """Disegna la traccia di un treno su un orario grafico.
+
+    posizione_y: funzione che, data una fermata, restituisce la
+    coordinata Y della stazione (o None per ignorarla).
+    Linea continua = orario programmato, tratteggiata = effettivo.
+    """
+    punti_prog = []
+    punti_eff = []
+
+    # Le fermate vanno percorse nell'ordine ricevuto dall'API;
+    # per ogni stazione si uniscono arrivo e partenza.
+    for f in fermate:
+        y = posizione_y(f)
+        if y is None:
+            continue
+
+        for campi, punti in (
+                (("arrivo_prog", "partenza_prog"), punti_prog),
+                (("arrivo_eff", "partenza_eff"), punti_eff),
+        ):
+            for campo in campi:
+                t = ms_a_secondi(f.get(campo))
+                if t is not None and (t, y) not in punti[-1:]:
+                    punti.append((t, y))
+
+    if punti_prog:
+        xp, yp = zip(*punti_prog)
+        grafico.plot(
+            xp, yp,
+            pen=pg.mkPen(colore, width=2),
+            symbol="o",
+            symbolSize=5,
+            symbolBrush=colore,
+            name=nome_prog,
+        )
+
+    if punti_eff:
+        xe, ye = zip(*punti_eff)
+        grafico.plot(
+            xe, ye,
+            pen=pg.mkPen(colore, width=2, style=Qt.PenStyle.DashLine),
+            symbol="t",
+            symbolSize=6,
+            symbolBrush=colore,
+            name=nome_eff,
+        )
+
+    # Etichetta con il numero del treno all'inizio della traccia.
+    inizio = punti_prog[0] if punti_prog else (
+        punti_eff[0] if punti_eff else None
+    )
+    if inizio is not None:
+        etichetta = pg.TextItem(str(numero), color=colore, anchor=(0, 1))
+        etichetta.setPos(*inizio)
+        grafico.addItem(etichetta)
+
 
 class OraAxis(pg.AxisItem):
     """Asse X con timestamp Unix visualizzati come HH:MM."""
 
+    # Intervalli "da orologio" tra le tacche, in secondi.
+    INTERVALLI = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600]
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Evita la scritta "(x1e+09)" accanto all'etichetta.
+        self.enableAutoSIPrefix(False)
+
+    def tickSpacing(self, minVal, maxVal, size):
+        """Tacche su minuti/ore tonde invece che su valori decimali."""
+        durata = maxVal - minVal
+        if durata <= 0 or size <= 0:
+            return super().tickSpacing(minVal, maxVal, size)
+
+        # Al massimo una tacca principale ogni ~80 pixel.
+        tacche_max = max(2, size / 80)
+        indice = len(self.INTERVALLI) - 1
+        for i, passo in enumerate(self.INTERVALLI):
+            if durata / passo <= tacche_max:
+                indice = i
+                break
+
+        principale = self.INTERVALLI[indice]
+        secondaria = self.INTERVALLI[indice - 1] if indice > 0 else 30
+        return [(principale, 0), (secondaria, 0)]
 
     def tickStrings(self, values, scale, spacing):
         return [
@@ -285,7 +440,14 @@ class Finestra(QMainWindow):
         self.resize(1250, 800)
 
         self.thread = None
+        self.thread_linea = None
         self.fermate_correnti = []
+
+        # Stato del grafico della linea in costruzione.
+        self.linea_corrente = None
+        self.y_stazioni_linea = {}
+        self.direzioni_in_legenda = set()
+        self.treni_falliti = []
 
         centrale = QWidget()
         self.setCentralWidget(centrale)
@@ -383,15 +545,6 @@ class Finestra(QMainWindow):
         self.grafico_ritardi.setLabel("left", "Ritardo", units="min")
         self.grafico_ritardi.setTitle("Ritardo lungo il percorso")
 
-        # Mappa: nome normalizzato della stazione -> coordinata Y
-        self.stazioni_grafico = {}
-
-        # Elenco delle stazioni nell'ordine in cui vengono scoperte
-        self.ordine_stazioni = []
-
-        # Treni già aggiunti al grafico
-        self.treni_grafico = set()
-
         layout_ritardi.addWidget(self.grafico_ritardi)
         self.tabs.addTab(pagina_ritardi, "Grafico ritardi")
 
@@ -409,10 +562,55 @@ class Finestra(QMainWindow):
         self.grafico_orario.showGrid(x=True, y=True, alpha=0.3)
         self.grafico_orario.setLabel("bottom", "Orario")
         self.grafico_orario.setLabel("left", "Stazione")
-        self.grafico_orario.addLegend()
+        self.grafico_orario.setTitle("Orario grafico del treno cercato")
+        self.grafico_orario.getAxis("left").setWidth(LARGHEZZA_ASSE_STAZIONI)
+        self.grafico_orario.addLegend(brush=pg.mkBrush(255, 255, 255, 220))
 
         layout_orario.addWidget(self.grafico_orario)
         self.tabs.addTab(pagina_orario, "Grafico orario")
+
+        # Scheda 5: orario grafico di una linea (più treni)
+        pagina_linea = QWidget()
+        layout_linea = QVBoxLayout(pagina_linea)
+
+        self.grafico_linea = pg.PlotWidget(
+            axisItems={
+                "bottom": OraAxis(orientation="bottom")
+            }
+        )
+        self.grafico_linea.setBackground("w")
+        self.grafico_linea.showGrid(x=True, y=True, alpha=0.3)
+        self.grafico_linea.setLabel("bottom", "Orario")
+        self.grafico_linea.setLabel("left", "Stazione")
+        self.grafico_linea.setTitle(
+            "Scegli una linea con il pulsante in alto a destra"
+        )
+        self.grafico_linea.addLegend(brush=pg.mkBrush(255, 255, 255, 220))
+        self.grafico_linea.invertY(True)
+        self.grafico_linea.getAxis("left").setWidth(LARGHEZZA_ASSE_STAZIONI)
+
+        layout_linea.addWidget(self.grafico_linea)
+        self.indice_tab_linea = self.tabs.addTab(
+            pagina_linea, "Orario linea"
+        )
+
+        # Pulsanti delle linee, a fianco delle schede.
+        pulsanti_linee = QWidget()
+        layout_pulsanti = QHBoxLayout(pulsanti_linee)
+        layout_pulsanti.setContentsMargins(0, 0, 0, 0)
+
+        self.pulsanti_linea = []
+        for nome_linea in LINEE:
+            pulsante = QPushButton(nome_linea)
+            pulsante.clicked.connect(
+                lambda _, nome=nome_linea: self.carica_linea(nome)
+            )
+            layout_pulsanti.addWidget(pulsante)
+            self.pulsanti_linea.append(pulsante)
+
+        self.tabs.setCornerWidget(
+            pulsanti_linee, Qt.Corner.TopRightCorner
+        )
 
         # Scheda 5: risposta completa per diagnostica
         pagina_json = QWidget()
@@ -489,7 +687,7 @@ class Finestra(QMainWindow):
 
         self.aggiorna_tabella(fermate)
         self.aggiorna_grafico_ritardi(fermate)
-        self.aggiorna_grafico_orario(fermate,numero)
+        self.aggiorna_grafico_orario(fermate, numero)
 
         import json
         self.output_json.setPlainText(
@@ -570,251 +768,131 @@ class Finestra(QMainWindow):
 
         self.grafico_ritardi.enableAutoRange()
 
-    def aggiorna_grafico_orario(self, fermate, numero_treno=None):
+    def aggiorna_grafico_orario(self, fermate, numero_treno):
+        """Orario grafico del solo treno cercato."""
+        self.grafico_orario.clear()
+
         if not fermate:
             return
 
-        # Se il numero non viene passato, proviamo a ricavarlo
-        # dalla finestra o usiamo un identificatore progressivo.
-        if numero_treno is None:
-            numero_treno = getattr(self, "numero_treno_corrente", None)
+        # Ogni fermata occupa una riga, nell'ordine del percorso.
+        posizioni = {id(f): i for i, f in enumerate(fermate)}
 
-        if numero_treno is None:
-            numero_treno = f"treno_{len(self.treni_grafico) + 1}"
-
-        numero_treno = str(numero_treno)
-
-        # Evita di disegnare due volte lo stesso treno.
-        if numero_treno in self.treni_grafico:
-            return
-
-        def chiave_stazione(nome):
-            return " ".join(str(nome or "").strip().casefold().split())
-
-        def converti_timestamp(valore):
-            if valore is None or valore == "":
-                return None
-            try:
-                return float(valore) / 1000.0
-            except (TypeError, ValueError):
-                return None
-
-        # Prima fase: impariamo le stazioni nuove.
-        for f in fermate:
-            nome = f.get("stazione", "").strip()
-            chiave = chiave_stazione(nome)
-
-            if not chiave:
-                continue
-
-            if chiave not in self.stazioni_grafico:
-                self.stazioni_grafico[chiave] = len(self.ordine_stazioni)
-                self.ordine_stazioni.append(nome)
-
-        # Seconda fase: raccogliamo i punti del treno corrente.
-        punti_prog = []
-        punti_eff = []
-
-        for f in fermate:
-            chiave = chiave_stazione(f.get("stazione", ""))
-
-            if chiave not in self.stazioni_grafico:
-                continue
-
-            y = self.stazioni_grafico[chiave]
-
-            for chiavi, punti in (
-                    (("arrivo_prog", "partenza_prog"), punti_prog),
-                    (("arrivo_eff", "partenza_eff"), punti_eff),
-            ):
-                orari = []
-
-                for campo in chiavi:
-                    timestamp = converti_timestamp(f.get(campo))
-                    if timestamp is not None:
-                        orari.append(timestamp)
-
-                # Unisce arrivo e partenza, in ordine temporale.
-                for timestamp in sorted(set(orari)):
-                    punti.append((timestamp, y))
-
-        # Ordina i punti secondo l'ordine temporale del treno.
-        # Le coordinate Y restano quelle delle stazioni già apprese.
-        # punti_prog.sort(key=lambda p: p[0])
-        # punti_eff.sort(key=lambda p: p[0])
-
-        # Assegna un colore al treno, così ogni ricerca è distinguibile.
-        palette = [
-            "#2878B5", "#D9534F", "#2E8B57",
-            "#8A56AC", "#D18B20", "#008C95",
-            "#CC6699", "#666666"
-        ]
-        colore = palette[len(self.treni_grafico) % len(palette)]
-
-        # Disegna una linea continua per il programmato.
-        if punti_prog:
-            xp, yp = zip(*punti_prog)
-            self.grafico_orario.plot(
-                xp, yp,
-                pen=pg.mkPen(colore, width=2),
-                symbol="o",
-                symbolSize=5,
-                symbolBrush=colore,
-                name=f"{numero_treno} programmato",
-                connect="all",
-            )
-
-        # Disegna una linea tratteggiata per l'effettivo.
-        if punti_eff:
-            xe, ye = zip(*punti_eff)
-            self.grafico_orario.plot(
-                xe, ye,
-                pen=pg.mkPen(colore, width=2, style=Qt.PenStyle.DashLine),
-                symbol="t",
-                symbolSize=6,
-                symbolBrush=colore,
-                name=f"{numero_treno} effettivo",
-                connect="all",
-            )
-
-        self.treni_grafico.add(numero_treno)
-
-        # Aggiorna tutte le etichette, mantenendo le vecchie linee.
-        asse_y = self.grafico_orario.getAxis("left")
-        ticks = [
-            (i, nome)
-            for i, nome in enumerate(self.ordine_stazioni)
-        ]
-        asse_y.setTicks([ticks])
-
-        self.grafico_orario.setLabel("bottom", "Orario")
-        self.grafico_orario.setLabel("left", "Stazione")
-        self.grafico_orario.setTitle("Confronto degli orari dei treni")
-
-        # L'asse Y deve comprendere anche le nuove stazioni.
-        self.grafico_orario.setYRange(
-            -0.5,
-            max(0.5, len(self.ordine_stazioni) - 0.5),
-            padding=0.02,
-        )
-        self.grafico_orario.invertY(True)
-
-        # Mantiene la vista temporale su tutti i treni.
-        self.grafico_orario.enableAutoRange(axis="x", enable=True)
-
-    def aggiorna_grafico_orario_old(self, fermate):
-        # self.grafico_orario.clear()
-
-        print("aggiorna grafico orario")
-        if not fermate:
-            return
-
-        # In PyQtGraph i timestamp sono espressi in secondi.
-        # L'API ViaggiaTreno li fornisce in millisecondi.
-        y = list(range(len(fermate)))
-        nomi = [f["stazione"] for f in fermate]
-
-        print(nomi)
-        pen_prog = pg.mkPen("#2878B5", width=3)
-        pen_eff = pg.mkPen("#D9534F", width=3)
-
-        simbolo_prog = pg.mkPen("#2878B5", width=2)
-        simbolo_eff = pg.mkPen("#D9534F", width=2)
-
-        # Ogni fermata viene disegnata sulla propria riga.
-        for i, f in enumerate(fermate):
-            arr_p = f.get("arrivo_prog")
-            par_p = f.get("partenza_prog")
-            arr_e = f.get("arrivo_eff")
-            par_e = f.get("partenza_eff")
-            print(arr_p, par_p, arr_e, par_e)
-            # Orari programmati: segmento orizzontale arrivo-partenza.
-            if arr_p is not None and par_p is not None:
-                x1, x2 = arr_p / 1000, par_p / 1000
-
-                self.grafico_orario.plot(
-                    [x1, x2], [i, i],
-                    pen=pen_prog,
-                    name="Programmato" if i == 0 else None,
-                )
-
-                self.grafico_orario.plot(
-                    [x1, x2], [i, i],
-                    pen=None,
-                    symbol="o",
-                    symbolSize=6,
-                    symbolPen=simbolo_prog,
-                    symbolBrush="w",
-                )
-
-            else:
-                # Se è disponibile un solo orario programmato,
-                # visualizza almeno quel punto.
-                timestamp = arr_p if arr_p is not None else par_p
-
-                if timestamp is not None:
-                    self.grafico_orario.plot(
-                        [timestamp / 1000], [i],
-                        pen=None,
-                        symbol="o",
-                        symbolSize=7,
-                        symbolPen=simbolo_prog,
-                        symbolBrush="w",
-                        name="Programmato" if i == 0 else None,
-                    )
-
-            # Orari effettivi: segmento distinto.
-            if arr_e is not None and par_e is not None:
-                x1, x2 = arr_e / 1000, par_e / 1000
-
-                self.grafico_orario.plot(
-                    [x1, x2], [i, i],
-                    pen=pen_eff,
-                    name="Effettivo" if i == 0 else None,
-                )
-
-                self.grafico_orario.plot(
-                    [x1, x2], [i, i],
-                    pen=None,
-                    symbol="o",
-                    symbolSize=6,
-                    symbolPen=simbolo_eff,
-                    symbolBrush="w",
-                )
-
-            else:
-                timestamp = arr_e if arr_e is not None else par_e
-
-                if timestamp is not None:
-                    self.grafico_orario.plot(
-                        [timestamp / 1000], [i],
-                        pen=None,
-                        symbol="o",
-                        symbolSize=7,
-                        symbolPen=simbolo_eff,
-                        symbolBrush="w",
-                        name="Effettivo" if i == 0 else None,
-                    )
-
-        # Le stazioni vengono mostrate dall'alto verso il basso
-        # nell'ordine del percorso.
-        asse_y = self.grafico_orario.getAxis("left")
-        asse_y.setTicks([list(zip(y, nomi))])
-
-        self.grafico_orario.setLabel("bottom", "Orario")
-        self.grafico_orario.setLabel("left", "Stazione")
-        self.grafico_orario.setTitle("Orari programmati ed effettivi")
-
-        self.grafico_orario.setYRange(
-            -0.5, len(fermate) - 0.5,
-            padding=0.02,
+        disegna_treno(
+            self.grafico_orario,
+            fermate,
+            lambda f: posizioni.get(id(f)),
+            COLORE_PARI,
+            numero_treno,
+            nome_prog="Programmato",
+            nome_eff="Effettivo",
         )
 
-        # Inverte l'asse verticale per mettere la prima stazione in alto.
+        self.grafico_orario.getAxis("left").setTicks([[
+            (i, f.get("stazione", "")) for i, f in enumerate(fermate)
+        ]])
+        self.grafico_orario.setTitle(
+            f"Orario grafico del treno {numero_treno}"
+        )
+        self.grafico_orario.setYRange(
+            -0.5, len(fermate) - 0.5, padding=0.02
+        )
         self.grafico_orario.invertY(True)
-
-        # L'asse X viene adattato agli orari presenti.
         self.grafico_orario.enableAutoRange(axis="x", enable=True)
+
+    # ---------- Orario grafico di una linea ----------
+
+    def carica_linea(self, nome_linea):
+        """Scarica tutti i treni della linea e ne costruisce il grafico."""
+        if self.thread_linea is not None and self.thread_linea.isRunning():
+            return
+
+        linea = LINEE[nome_linea]
+
+        self.linea_corrente = nome_linea
+        self.y_stazioni_linea = {
+            codice: i for i, (codice, _) in enumerate(linea["stazioni"])
+        }
+        self.direzioni_in_legenda = set()
+        self.treni_falliti = []
+
+        # Prepara un grafico vuoto con le stazioni della linea.
+        self.grafico_linea.clear()
+        self.grafico_linea.getAxis("left").setTicks([[
+            (i, nome) for i, (_, nome) in enumerate(linea["stazioni"])
+        ]])
+        self.grafico_linea.setYRange(
+            -0.5, len(linea["stazioni"]) - 0.5, padding=0.02
+        )
+        self.grafico_linea.setTitle(f"Orario grafico {nome_linea}")
+        self.tabs.setCurrentIndex(self.indice_tab_linea)
+
+        for pulsante in self.pulsanti_linea:
+            pulsante.setEnabled(False)
+
+        numeri = linea["treni"]
+        self.stato.setText(
+            f"{nome_linea}: scaricamento di {len(numeri)} treni..."
+        )
+
+        self.thread_linea = RicercaLinea(numeri)
+        self.thread_linea.treno_pronto.connect(self.aggiungi_treno_linea)
+        self.thread_linea.treno_fallito.connect(self.treno_linea_fallito)
+        self.thread_linea.progresso.connect(self.progresso_linea)
+        self.thread_linea.finished.connect(self.linea_terminata)
+        self.thread_linea.start()
+
+    def aggiungi_treno_linea(self, risultato):
+        numero = risultato["numero"]
+        pari = int(numero) % 2 == 0
+        colore = COLORE_PARI if pari else COLORE_DISPARI
+
+        # In legenda una sola voce per direzione e tipo di orario.
+        direzione = "pari" if pari else "dispari"
+        nome_prog = nome_eff = None
+        if direzione not in self.direzioni_in_legenda:
+            self.direzioni_in_legenda.add(direzione)
+            nome_prog = f"Treni {direzione} programmato"
+            nome_eff = f"Treni {direzione} effettivo"
+
+        disegna_treno(
+            self.grafico_linea,
+            risultato["fermate"],
+            lambda f: self.y_stazioni_linea.get(f.get("id")),
+            colore,
+            numero,
+            nome_prog=nome_prog,
+            nome_eff=nome_eff,
+        )
+        self.grafico_linea.enableAutoRange(axis="x", enable=True)
+
+    def treno_linea_fallito(self, numero, messaggio):
+        self.treni_falliti.append(numero)
+        print(f"Treno {numero} non disponibile: {messaggio}")
+
+    def progresso_linea(self, fatti, totale):
+        self.stato.setText(
+            f"{self.linea_corrente}: {fatti}/{totale} treni scaricati"
+        )
+
+    def linea_terminata(self):
+        for pulsante in self.pulsanti_linea:
+            pulsante.setEnabled(True)
+
+        testo = f"{self.linea_corrente}: grafico completato."
+        if self.treni_falliti:
+            testo += (
+                " Treni non disponibili: "
+                + ", ".join(self.treni_falliti)
+            )
+        self.stato.setText(testo)
+
+    def closeEvent(self, event):
+        # Interrompe lo scaricamento della linea prima di chiudere.
+        if self.thread_linea is not None and self.thread_linea.isRunning():
+            self.thread_linea.requestInterruption()
+            self.thread_linea.wait()
+        super().closeEvent(event)
 
     def mostra_errore(self, messaggio):
         self.stato.setText("Errore durante la ricerca.")
