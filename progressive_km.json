@@ -1,0 +1,17 @@
+{
+  "descrizione": "Progressive chilometriche per l'asse 'Scala km' dell'orario grafico. Tutte le stazioni devono riferirsi alla stessa origine (Monza = 0). Prima di Monza usare valori negativi (es. Milano Centrale = -11.934). Il codice è quello ViaggiaTreno; le voci con codice null vengono ignorate.",
+  "origine": "MONZA",
+  "stazioni": [
+    {"codice": "S01322", "nome": "MONZA", "km": 0.000, "note": "Nodo di interscambio (km 11+934 da Milano Centrale)"},
+    {"codice": "S01510", "nome": "ARCORE", "km": 6.558, "note": ""},
+    {"codice": "S01511", "nome": "CARNATE USMATE", "km": 11.803, "note": "Diramazione per Bergamo e Seregno"},
+    {"codice": "S01512", "nome": "OSNAGO", "km": 14.850, "note": ""},
+    {"codice": "S01513", "nome": "CERNUSCO-MERATE", "km": 16.869, "note": ""},
+    {"codice": "S01514", "nome": "OLGIATE-CALCO-BRIVIO", "km": 20.758, "note": ""},
+    {"codice": "S01515", "nome": "AIRUNO", "km": 24.184, "note": ""},
+    {"codice": "S01524", "nome": "CALOLZIOCORTE OLGINATE", "km": 26.046, "note": "Innesto linea da Bergamo (km 30+404 da Bergamo)"},
+    {"codice": null, "nome": "VERCURAGO-SAN GIROLAMO", "km": 27.515, "note": "Fermata soppressa"},
+    {"codice": "S01522", "nome": "LECCO MAGGIANICO", "km": 29.713, "note": ""},
+    {"codice": "S01520", "nome": "LECCO", "km": 32.933, "note": "Prosegue verso Colico / Tirano"}
+  ]
+}

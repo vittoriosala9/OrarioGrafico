@@ -1,10 +1,11 @@
 
 import sys
 import json
-import os
+import sqlite3
 import requests
 import numpy as np
 
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -25,6 +26,8 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QMessageBox,
     QTabWidget,
+    QCheckBox,
+    QComboBox,
 )
 
 import pyqtgraph as pg
@@ -43,16 +46,57 @@ HEADERS = {
 
 ROME_TZ = ZoneInfo("Europe/Rome")
 
-# Archivio locale dei treni arrivati: database/AAAA-MM-GG/<numero>.json
+# Archivio locale dei treni arrivati: un file SQLite al giorno,
+# database/AAAA-MM-GG.sqlite, con una riga per treno.
 CARTELLA_DATABASE = Path(__file__).resolve().parent / "database"
 
+SCHEMA_DATABASE = """
+CREATE TABLE IF NOT EXISTS treni (
+    numero          TEXT PRIMARY KEY,
+    identificativo  TEXT NOT NULL,  -- JSON completo di cercaNumeroTreno
+    dati            TEXT NOT NULL,  -- JSON completo di andamentoTreno
+    salvato_il      TEXT NOT NULL   -- data e ora del salvataggio (ISO)
+)
+"""
 
-def cartella_oggi():
-    """Cartella del database per la data odierna (ora italiana)."""
-    oggi = datetime.now(ROME_TZ).strftime("%Y-%m-%d")
-    cartella = CARTELLA_DATABASE / oggi
-    cartella.mkdir(parents=True, exist_ok=True)
-    return cartella
+
+def data_oggi():
+    """Data odierna (ora italiana) nel formato AAAA-MM-GG."""
+    return datetime.now(ROME_TZ).strftime("%Y-%m-%d")
+
+
+def data_corsa(identificativo):
+    """Data della corsa (AAAA-MM-GG) indicata dall'API.
+
+    Un treno serale può arrivare dopo mezzanotte (es. 2844): va
+    archiviato nel giorno in cui è partito, non in quello in cui
+    è stato scaricato.
+    """
+    data = str(identificativo.get("dataPartenza") or "")[:10]
+
+    if len(data) == 10 and data[4] == "-" and data[7] == "-":
+        return data
+
+    millis = identificativo.get("millisDataPartenza")
+    try:
+        return datetime.fromtimestamp(
+            int(millis) / 1000, tz=ROME_TZ
+        ).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return data_oggi()
+
+
+def apri_database(data=None):
+    """Apre (e se serve crea) il database di un giorno (default: oggi).
+
+    Ogni chiamata apre una connessione propria: le connessioni
+    SQLite non vanno condivise tra thread.
+    """
+    CARTELLA_DATABASE.mkdir(parents=True, exist_ok=True)
+    percorso = CARTELLA_DATABASE / f"{data or data_oggi()}.sqlite"
+    connessione = sqlite3.connect(percorso, timeout=10)
+    connessione.execute(SCHEMA_DATABASE)
+    return connessione
 
 
 def treno_arrivato(dati):
@@ -69,37 +113,43 @@ def treno_arrivato(dati):
 
 
 def leggi_da_database(numero):
-    """Restituisce i dati salvati oggi per il treno, oppure None."""
-    percorso = cartella_oggi() / f"{numero}.json"
-
-    if not percorso.exists():
-        return None
-
+    """Restituisce (identificativo, dati) salvati oggi, oppure None."""
     try:
-        with open(percorso, encoding="utf-8") as file:
-            contenuto = json.load(file)
-        return contenuto["identificativo"], contenuto["dati"]
-    except (OSError, ValueError, KeyError) as exc:
-        # File illeggibile: si ripiega sulla richiesta online.
-        print(f"Database: impossibile leggere {percorso}: {exc}")
+        with closing(apri_database()) as connessione:
+            riga = connessione.execute(
+                "SELECT identificativo, dati FROM treni WHERE numero = ?",
+                (str(numero),),
+            ).fetchone()
+
+        if riga is None:
+            return None
+
+        return json.loads(riga[0]), json.loads(riga[1])
+    except (sqlite3.Error, ValueError) as exc:
+        # Database illeggibile: si ripiega sulla richiesta online.
+        print(f"Database: impossibile leggere il treno {numero}: {exc}")
         return None
 
 
 def salva_in_database(numero, identificativo, dati):
-    """Salva la risposta di un treno arrivato a destinazione."""
-    percorso = cartella_oggi() / f"{numero}.json"
-    temporaneo = percorso.with_suffix(".tmp")
+    """Salva le risposte complete di un treno arrivato a destinazione.
 
-    # Scrittura su file temporaneo e poi rinomina, così un file
-    # interrotto a metà non viene mai letto come valido.
-    with open(temporaneo, "w", encoding="utf-8") as file:
-        json.dump(
-            {"identificativo": identificativo, "dati": dati},
-            file,
-            indent=2,
-            ensure_ascii=False,
-        )
-    os.replace(temporaneo, percorso)
+    Il file è quello della data della corsa, non di oggi.
+    """
+    with closing(apri_database(data_corsa(identificativo))) as connessione:
+        # "with connessione" esegue il commit (o il rollback).
+        with connessione:
+            connessione.execute(
+                "INSERT OR REPLACE INTO treni "
+                "(numero, identificativo, dati, salvato_il) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    str(numero),
+                    json.dumps(identificativo, ensure_ascii=False),
+                    json.dumps(dati, ensure_ascii=False),
+                    datetime.now(ROME_TZ).isoformat(timespec="seconds"),
+                ),
+            )
 
 
 def format_timestamp(timestamp):
@@ -260,6 +310,7 @@ def estrai_fermate2(dati):
 # ViaggiaTreno, più affidabile del nome.
 LINEE = {
     "Carnate-Seregno": {
+        "colore": "#2E8B57",
         "treni": list(range(10254, 10281)),
         "stazioni": [
             ("S01511", "CARNATE USMATE"),
@@ -268,15 +319,165 @@ LINEE = {
             ("S01318", "SEREGNO"),
         ],
     },
+    "S8 Milano-Lecco": {
+        # Pari: Milano P. Garibaldi -> Lecco; dispari: Lecco -> Milano.
+        "colore": "#2878B5",
+        "treni": list(range(24814, 24873)),
+        "stazioni": [
+            ("S01645", "MILANO PORTA GARIBALDI"),
+            ("S01326", "MILANO GRECO PIRELLI"),
+            ("S01325", "SESTO S.GIOVANNI"),
+            ("S01322", "MONZA"),
+            ("S01510", "ARCORE"),
+            ("S01511", "CARNATE USMATE"),
+            ("S01512", "OSNAGO"),
+            ("S01513", "CERNUSCO-MERATE"),
+            ("S01514", "OLGIATE-CALCO-BRIVIO"),
+            ("S01515", "AIRUNO"),
+            ("S01524", "CALOLZIOCORTE OLGINATE"),
+            ("S01522", "LECCO MAGGIANICO"),
+            ("S01520", "LECCO"),
+        ],
+    },
+    "RE8 Milano-Tirano": {
+        # Pari: Milano C.le -> Valtellina; dispari: verso Milano.
+        # Alcune fermate sono servite solo da pochi treni (es. 2817
+        # omnibus in Valtellina, 2813 via Carnate, 2811 a Dervio).
+        "colore": "#D9534F",
+        "treni": list(range(2811, 2846)),
+        "stazioni": [
+            ("S01700", "MILANO CENTRALE"),
+            ("S01322", "MONZA"),
+            ("S01511", "CARNATE USMATE"),
+            ("S01524", "CALOLZIOCORTE OLGINATE"),
+            ("S01520", "LECCO"),
+            ("S01415", "MANDELLO DEL LARIO"),
+            ("S01411", "VARENNA ESINO"),
+            ("S01409", "BELLANO TARTAVALLE TERME"),
+            ("S01408", "DERVIO"),
+            ("S01420", "COLICO"),
+            ("S01425", "MORBEGNO"),
+            ("S01430", "SONDRIO"),
+            ("S01433", "POGGIRIDENTI-TRESIVIO-PIATEDA"),
+            ("S01434", "PONTE IN VALTELLINA"),
+            ("S01435", "CHIURO"),
+            ("S01436", "S.GIACOMO DI TEGLIO"),
+            ("S01437", "TRESENDA-APRICA-TEGLIO"),
+            ("S01438", "BIANZONE"),
+            ("S01439", "VILLA DI TIRANO"),
+            ("S01440", "TIRANO"),
+        ],
+    },
 }
 
-# Colori per direzione: numeri pari e dispari viaggiano
-# normalmente in direzioni opposte.
-COLORE_PARI = "#2878B5"
-COLORE_DISPARI = "#D9534F"
+# Progressive chilometriche (km) per l'asse "Scala km" dell'orario
+# grafico delle linee, lette da progressive_km.json (stessa cartella
+# dello script). Tutte le stazioni si riferiscono alla stessa origine.
+FILE_PROGRESSIVE = Path(__file__).resolve().parent / "progressive_km.json"
+
+
+def carica_progressive(percorso=FILE_PROGRESSIVE):
+    """Legge le progressive km: restituisce {codice stazione: km}.
+
+    Le voci senza codice (es. fermate soppresse) vengono ignorate.
+    Se il file manca o non è valido restituisce un dizionario vuoto:
+    l'asse dell'orario grafico resta allora a stazioni equidistanti.
+    """
+    try:
+        with open(percorso, encoding="utf-8") as file:
+            contenuto = json.load(file)
+
+        progressive = {}
+        for stazione in contenuto.get("stazioni", []):
+            codice = stazione.get("codice")
+            if codice:
+                progressive[codice] = float(stazione["km"])
+        return progressive
+
+    except FileNotFoundError:
+        print(f"Progressive km: file {percorso.name} non trovato.")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"Progressive km: impossibile leggere {percorso.name}: {exc}")
+
+    return {}
+
+
+PROGRESSIVE_KM = carica_progressive()
+
+
+# Colore della traccia nell'orario grafico del treno singolo.
+COLORE_TRENO_SINGOLO = "#2878B5"
+
+
+def ordina_stazioni(nomi_linee):
+    """Unisce gli elenchi di stazioni di più linee in un unico ordine.
+
+    Ogni linea impone l'ordine delle proprie stazioni; le stazioni
+    comuni (es. Monza, Lecco) fanno da raccordo. Restituisce
+    (ordine, successori): ordine è la lista di (codice, nome),
+    successori il grafo stazione -> stazioni seguenti, usato per
+    riconoscere i rami diversi. Solleva ValueError se le linee
+    elencano le stazioni comuni in ordini contraddittori.
+    """
+    nomi = {}
+    successori = {}
+    prima_comparsa = {}
+
+    for nome_linea in nomi_linee:
+        stazioni = LINEE[nome_linea]["stazioni"]
+        for codice, nome in stazioni:
+            nomi.setdefault(codice, nome)
+            successori.setdefault(codice, set())
+            prima_comparsa.setdefault(codice, len(prima_comparsa))
+        for (precedente, _), (seguente, _) in zip(stazioni, stazioni[1:]):
+            successori[precedente].add(seguente)
+
+    # Ordinamento topologico; a parità si mantiene l'ordine in cui
+    # le stazioni compaiono, così le stazioni di un ramo restano vicine.
+    entranti = {codice: 0 for codice in nomi}
+    for seguenti in successori.values():
+        for codice in seguenti:
+            entranti[codice] += 1
+
+    pronte = [codice for codice in nomi if entranti[codice] == 0]
+    ordine = []
+
+    while pronte:
+        pronte.sort(key=prima_comparsa.get)
+        codice = pronte.pop(0)
+        ordine.append(codice)
+        for seguente in successori[codice]:
+            entranti[seguente] -= 1
+            if entranti[seguente] == 0:
+                pronte.append(seguente)
+
+    if len(ordine) != len(nomi):
+        raise ValueError(
+            "Le linee selezionate elencano le stazioni in ordini "
+            "contraddittori."
+        )
+
+    return [(codice, nomi[codice]) for codice in ordine], successori
+
+
+def raggiungibile(successori, partenza, arrivo):
+    """True se 'arrivo' segue 'partenza' lungo almeno una linea."""
+    da_visitare = [partenza]
+    visitate = set()
+
+    while da_visitare:
+        codice = da_visitare.pop()
+        if codice == arrivo:
+            return True
+        if codice in visitate:
+            continue
+        visitate.add(codice)
+        da_visitare.extend(successori.get(codice, ()))
+
+    return False
 
 # Spazio (pixel) riservato ai nomi delle stazioni sull'asse Y.
-LARGHEZZA_ASSE_STAZIONI = 150
+LARGHEZZA_ASSE_STAZIONI = 240
 
 
 def scarica_treno(session, numero):
@@ -333,7 +534,7 @@ def scarica_treno(session, numero):
     if treno_arrivato(dati):
         try:
             salva_in_database(numero, identificativo, dati)
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             print(f"Database: impossibile salvare il treno {numero}: {exc}")
 
     return risultato
@@ -374,10 +575,11 @@ class RicercaTreno(QThread):
 
 
 class RicercaLinea(QThread):
-    """Scarica in sequenza tutti i treni di una linea.
+    """Scarica in sequenza i treni di una o più linee.
 
-    Ogni treno viene emesso appena disponibile, così il grafico
-    si costruisce progressivamente. Un treno non trovato non
+    Riceve coppie (linea, numero). Ogni treno viene emesso appena
+    disponibile (con la chiave "linea"), così il grafico si
+    costruisce progressivamente. Un treno non trovato non
     interrompe la ricerca degli altri.
     """
 
@@ -385,20 +587,22 @@ class RicercaLinea(QThread):
     treno_fallito = pyqtSignal(str, str)
     progresso = pyqtSignal(int, int)
 
-    def __init__(self, numeri):
+    def __init__(self, treni):
         super().__init__()
-        self.numeri = [str(n) for n in numeri]
+        self.treni = [(linea, str(numero)) for linea, numero in treni]
 
     def run(self):
         session = requests.Session()
-        totale = len(self.numeri)
+        totale = len(self.treni)
 
-        for indice, numero in enumerate(self.numeri, start=1):
+        for indice, (linea, numero) in enumerate(self.treni, start=1):
             if self.isInterruptionRequested():
                 break
 
             try:
-                self.treno_pronto.emit(scarica_treno(session, numero))
+                risultato = scarica_treno(session, numero)
+                risultato["linea"] = linea
+                self.treno_pronto.emit(risultato)
             except Exception as exc:
                 self.treno_fallito.emit(numero, str(exc))
 
@@ -416,11 +620,14 @@ def ms_a_secondi(valore):
 
 
 def disegna_treno(grafico, fermate, posizione_y, colore,
-                  numero, nome_prog=None, nome_eff=None):
+                  numero, nome_prog=None, nome_eff=None,
+                  intervallo_y=None):
     """Disegna la traccia di un treno su un orario grafico.
 
     posizione_y: funzione che, data una fermata, restituisce la
     coordinata Y della stazione (o None per ignorarla).
+    intervallo_y: (min, max) della parte visibile, usato per
+    posizionare l'etichetta del numero dentro il grafico.
     Linea continua = orario programmato, tratteggiata = effettivo.
     """
     punti_prog = []
@@ -465,9 +672,11 @@ def disegna_treno(grafico, fermate, posizione_y, colore,
         )
 
     # Etichetta con il numero del treno all'inizio della traccia.
-    inizio = punti_prog[0] if punti_prog else (
-        punti_eff[0] if punti_eff else None
-    )
+    punti = punti_prog or punti_eff
+    if intervallo_y is not None:
+        y_min, y_max = intervallo_y
+        punti = [p for p in punti if y_min <= p[1] <= y_max]
+    inizio = punti[0] if punti else None
     if inizio is not None:
         etichetta = pg.TextItem(str(numero), color=colore, anchor=(0, 1))
         etichetta.setPos(*inizio)
@@ -520,17 +729,26 @@ class Finestra(QMainWindow):
         )
         self.resize(1250, 800)
 
-        cartella_oggi()
+        # Crea subito il database del giorno.
+        apri_database().close()
 
         self.thread = None
         self.thread_linea = None
         self.fermate_correnti = []
 
-        # Stato del grafico della linea in costruzione.
-        self.linea_corrente = None
+        # Orario grafico delle linee.
+        # Treni scaricati, per linea: {linea: {numero: risultato}}.
+        # Restano in memoria per ridisegnare senza nuove richieste.
+        self.treni_linee = {}
+        self.data_treni_linee = data_oggi()
+        self.linee_visualizzate = []
         self.y_stazioni_linea = {}
-        self.direzioni_in_legenda = set()
+        self.intervallo_y_linea = None
+        self.nota_asse_linea = ""
+        self.ordine_stazioni_linee = []
+        self.successori_stazioni = {}
         self.treni_falliti = []
+        self.treni_da_database = 0
 
         centrale = QWidget()
         self.setCentralWidget(centrale)
@@ -652,9 +870,64 @@ class Finestra(QMainWindow):
         layout_orario.addWidget(self.grafico_orario)
         self.tabs.addTab(pagina_orario, "Grafico orario")
 
-        # Scheda 5: orario grafico di una linea (più treni)
+        # Scheda 5: orario grafico di più linee su un intervallo
         pagina_linea = QWidget()
         layout_linea = QVBoxLayout(pagina_linea)
+
+        barra_linee = QHBoxLayout()
+        barra_linee.addWidget(QLabel("Linee:"))
+
+        self.caselle_linee = {}
+        for nome_linea in LINEE:
+            casella = QCheckBox(nome_linea)
+            casella.toggled.connect(self.aggiorna_elenco_stazioni)
+            barra_linee.addWidget(casella)
+            self.caselle_linee[nome_linea] = casella
+
+        barra_linee.addStretch()
+
+        barra_linee.addWidget(QLabel("Da:"))
+        self.combo_da = QComboBox()
+        barra_linee.addWidget(self.combo_da)
+
+        barra_linee.addWidget(QLabel("A:"))
+        self.combo_a = QComboBox()
+        barra_linee.addWidget(self.combo_a)
+
+        self.casella_km = QCheckBox("Scala km")
+        self.casella_km.setChecked(True)
+        self.casella_km.setToolTip(
+            "Stazioni alla distanza reale (progressive chilometriche). "
+            "Se manca la progressiva di una stazione dell'intervallo "
+            "si usano stazioni equidistanti."
+        )
+        barra_linee.addWidget(self.casella_km)
+
+        self.btn_disegna = QPushButton("Disegna")
+        self.btn_disegna.clicked.connect(lambda: self.disegna_linee())
+        barra_linee.addWidget(self.btn_disegna)
+
+        self.btn_aggiorna_linee = QPushButton("Aggiorna dati")
+        self.btn_aggiorna_linee.setToolTip(
+            "Scarica di nuovo i treni delle linee selezionate "
+            "(i treni arrivati vengono letti dal database)."
+        )
+        self.btn_aggiorna_linee.clicked.connect(
+            lambda: self.disegna_linee(forza_scaricamento=True)
+        )
+        barra_linee.addWidget(self.btn_aggiorna_linee)
+
+        layout_linea.addLayout(barra_linee)
+
+        # Controlli disattivati durante lo scaricamento.
+        self.controlli_linee = [
+            *self.caselle_linee.values(),
+            self.combo_da,
+            self.combo_a,
+            self.casella_km,
+            self.btn_disegna,
+            self.btn_aggiorna_linee,
+        ]
 
         self.grafico_linea = pg.PlotWidget(
             axisItems={
@@ -666,7 +939,7 @@ class Finestra(QMainWindow):
         self.grafico_linea.setLabel("bottom", "Orario")
         self.grafico_linea.setLabel("left", "Stazione")
         self.grafico_linea.setTitle(
-            "Scegli una linea con il pulsante in alto a destra"
+            "Seleziona una o più linee e l'intervallo di stazioni"
         )
         self.grafico_linea.addLegend(brush=pg.mkBrush(255, 255, 255, 220))
         self.grafico_linea.invertY(True)
@@ -674,25 +947,7 @@ class Finestra(QMainWindow):
 
         layout_linea.addWidget(self.grafico_linea)
         self.indice_tab_linea = self.tabs.addTab(
-            pagina_linea, "Orario linea"
-        )
-
-        # Pulsanti delle linee, a fianco delle schede.
-        pulsanti_linee = QWidget()
-        layout_pulsanti = QHBoxLayout(pulsanti_linee)
-        layout_pulsanti.setContentsMargins(0, 0, 0, 0)
-
-        self.pulsanti_linea = []
-        for nome_linea in LINEE:
-            pulsante = QPushButton(nome_linea)
-            pulsante.clicked.connect(
-                lambda _, nome=nome_linea: self.carica_linea(nome)
-            )
-            layout_pulsanti.addWidget(pulsante)
-            self.pulsanti_linea.append(pulsante)
-
-        self.tabs.setCornerWidget(
-            pulsanti_linee, Qt.Corner.TopRightCorner
+            pagina_linea, "Orario linee"
         )
 
         # Scheda 5: risposta completa per diagnostica
@@ -868,7 +1123,7 @@ class Finestra(QMainWindow):
             self.grafico_orario,
             fermate,
             lambda f: posizioni.get(id(f)),
-            COLORE_PARI,
+            COLORE_TRENO_SINGOLO,
             numero_treno,
             nome_prog="Programmato",
             nome_eff="Effettivo",
@@ -888,89 +1143,271 @@ class Finestra(QMainWindow):
 
     # ---------- Orario grafico di una linea ----------
 
-    def carica_linea(self, nome_linea):
-        """Scarica tutti i treni della linea e ne costruisce il grafico."""
+    def linee_selezionate(self):
+        return [
+            nome for nome, casella in self.caselle_linee.items()
+            if casella.isChecked()
+        ]
+
+    def aggiorna_elenco_stazioni(self):
+        """Ricostruisce gli elenchi Da/A per le linee selezionate."""
+        codice_da = self.combo_da.currentData()
+        codice_a = self.combo_a.currentData()
+
+        self.combo_da.clear()
+        self.combo_a.clear()
+        self.ordine_stazioni_linee = []
+        self.successori_stazioni = {}
+
+        linee = self.linee_selezionate()
+        if not linee:
+            return
+
+        try:
+            ordine, successori = ordina_stazioni(linee)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Linee incompatibili", str(exc))
+            return
+
+        self.ordine_stazioni_linee = ordine
+        self.successori_stazioni = successori
+
+        for codice, nome in ordine:
+            self.combo_da.addItem(nome, codice)
+            self.combo_a.addItem(nome, codice)
+
+        # Mantiene la scelta precedente, se ancora disponibile;
+        # altrimenti propone l'intero percorso.
+        indice_da = self.combo_da.findData(codice_da)
+        indice_a = self.combo_a.findData(codice_a)
+        self.combo_da.setCurrentIndex(indice_da if indice_da >= 0 else 0)
+        self.combo_a.setCurrentIndex(
+            indice_a if indice_a >= 0 else len(ordine) - 1
+        )
+
+    def stazioni_intervallo(self):
+        """Stazioni tra Da e A, nell'ordine di visualizzazione.
+
+        Restituisce None (dopo aver avvisato) se l'intervallo non è
+        valido, per esempio se attraversa due rami diversi.
+        """
+        codici = [codice for codice, _ in self.ordine_stazioni_linee]
+        codice_da = self.combo_da.currentData()
+        codice_a = self.combo_a.currentData()
+
+        if codice_da is None or codice_a is None:
+            return None
+
+        if codice_da == codice_a:
+            QMessageBox.warning(
+                self, "Intervallo non valido",
+                "Scegli due stazioni diverse.",
+            )
+            return None
+
+        i, j = codici.index(codice_da), codici.index(codice_a)
+        intervallo = self.ordine_stazioni_linee[min(i, j):max(i, j) + 1]
+
+        # Ogni stazione deve seguire la precedente lungo una linea:
+        # altrimenti l'intervallo mescola rami diversi.
+        for (codice1, nome1), (codice2, nome2) in zip(
+                intervallo, intervallo[1:]):
+            if not raggiungibile(self.successori_stazioni, codice1, codice2):
+                QMessageBox.warning(
+                    self, "Rami diversi",
+                    f"{nome1} e {nome2} si trovano su rami diversi "
+                    "delle linee selezionate.\n\n"
+                    "Restringi l'intervallo al tratto comune "
+                    "(es. Monza - Lecco).",
+                )
+                return None
+
+        # La stazione 'Da' va in alto.
+        if i > j:
+            intervallo.reverse()
+
+        return intervallo
+
+    def disegna_linee(self, forza_scaricamento=False):
+        """Disegna le linee selezionate sull'intervallo Da-A.
+
+        Usa i treni già in memoria e scarica solo le linee mancanti
+        (o tutte quelle selezionate, con forza_scaricamento).
+        """
         if self.thread_linea is not None and self.thread_linea.isRunning():
             return
 
-        linea = LINEE[nome_linea]
+        linee = self.linee_selezionate()
+        if not linee:
+            QMessageBox.warning(
+                self, "Nessuna linea",
+                "Seleziona almeno una linea.",
+            )
+            return
 
-        self.linea_corrente = nome_linea
-        self.y_stazioni_linea = {
-            codice: i for i, (codice, _) in enumerate(linea["stazioni"])
-        }
-        self.direzioni_in_legenda = set()
+        intervallo = self.stazioni_intervallo()
+        if intervallo is None:
+            return
+
+        # Cambiato giorno: i treni in memoria sono di ieri.
+        if data_oggi() != self.data_treni_linee:
+            self.treni_linee.clear()
+            self.data_treni_linee = data_oggi()
+
+        da_scaricare = [
+            linea for linea in linee
+            if forza_scaricamento or linea not in self.treni_linee
+        ]
+        for linea in da_scaricare:
+            self.treni_linee[linea] = {}
+
+        self.linee_visualizzate = linee
+
+        senza_km = [
+            nome for codice, nome in intervallo
+            if codice not in PROGRESSIVE_KM
+        ]
+        usa_km = self.casella_km.isChecked() and not senza_km
+
+        if usa_km:
+            # Tutte le stazioni con progressiva, anche fuori
+            # dall'intervallo: così un treno che attraversa
+            # l'intervallo senza fermarsi viene comunque disegnato
+            # (la traccia è tagliata dai bordi del grafico).
+            self.y_stazioni_linea = dict(PROGRESSIVE_KM)
+            y_da = PROGRESSIVE_KM[intervallo[0][0]]
+            y_a = PROGRESSIVE_KM[intervallo[-1][0]]
+            ticks = [
+                (PROGRESSIVE_KM[codice], nome)
+                for codice, nome in intervallo
+            ]
+            # La stazione 'Da' resta in alto.
+            inverti = y_da < y_a
+            self.nota_asse_linea = "Asse in km."
+        else:
+            self.y_stazioni_linea = {
+                codice: y for y, (codice, _) in enumerate(intervallo)
+            }
+            y_da, y_a = 0, len(intervallo) - 1
+            ticks = [(y, nome) for y, (_, nome) in enumerate(intervallo)]
+            inverti = True
+            self.nota_asse_linea = "Stazioni equidistanti."
+            if self.casella_km.isChecked():
+                self.nota_asse_linea += (
+                    " Progressive km mancanti per: "
+                    + ", ".join(senza_km)
+                )
+
+        self.intervallo_y_linea = (min(y_da, y_a), max(y_da, y_a))
+
+        # Grafico vuoto con le stazioni dell'intervallo.
+        self.grafico_linea.clear()
+        legenda = self.grafico_linea.plotItem.legend
+        legenda.clear()
+
+        self.grafico_linea.getAxis("left").setTicks([ticks])
+        self.grafico_linea.invertY(inverti)
+        margine = 0.5 if not usa_km else 0.03 * abs(y_a - y_da)
+        self.grafico_linea.setYRange(
+            self.intervallo_y_linea[0] - margine,
+            self.intervallo_y_linea[1] + margine,
+            padding=0,
+        )
+        self.grafico_linea.setTitle(
+            f"{' + '.join(linee)}  |  "
+            f"{intervallo[0][1]} - {intervallo[-1][1]}"
+        )
+
+        # Legenda: una voce per linea e tipo di orario.
+        for linea in linee:
+            colore = LINEE[linea]["colore"]
+            legenda.addItem(
+                pg.PlotDataItem(pen=pg.mkPen(colore, width=2)),
+                f"{linea} programmato",
+            )
+            legenda.addItem(
+                pg.PlotDataItem(
+                    pen=pg.mkPen(colore, width=2,
+                                 style=Qt.PenStyle.DashLine)
+                ),
+                f"{linea} effettivo",
+            )
+
+        # Treni già in memoria.
+        for linea in linee:
+            for risultato in self.treni_linee[linea].values():
+                self.disegna_treno_linea(risultato)
+        self.grafico_linea.enableAutoRange(axis="x", enable=True)
+
+        if not da_scaricare:
+            totale = sum(len(self.treni_linee[l]) for l in linee)
+            self.stato.setText(
+                f"Grafico disegnato con {totale} treni in memoria. "
+                f"{self.nota_asse_linea}"
+            )
+            return
+
+        treni = [
+            (linea, numero)
+            for linea in da_scaricare
+            for numero in LINEE[linea]["treni"]
+        ]
+
         self.treni_falliti = []
         self.treni_da_database = 0
+        for controllo in self.controlli_linee:
+            controllo.setEnabled(False)
 
-        # Prepara un grafico vuoto con le stazioni della linea.
-        self.grafico_linea.clear()
-        self.grafico_linea.getAxis("left").setTicks([[
-            (i, nome) for i, (_, nome) in enumerate(linea["stazioni"])
-        ]])
-        self.grafico_linea.setYRange(
-            -0.5, len(linea["stazioni"]) - 0.5, padding=0.02
-        )
-        self.grafico_linea.setTitle(f"Orario grafico {nome_linea}")
-        self.tabs.setCurrentIndex(self.indice_tab_linea)
-
-        for pulsante in self.pulsanti_linea:
-            pulsante.setEnabled(False)
-
-        numeri = linea["treni"]
         self.stato.setText(
-            f"{nome_linea}: scaricamento di {len(numeri)} treni..."
+            f"{', '.join(da_scaricare)}: scaricamento di "
+            f"{len(treni)} treni..."
         )
 
-        self.thread_linea = RicercaLinea(numeri)
+        self.thread_linea = RicercaLinea(treni)
         self.thread_linea.treno_pronto.connect(self.aggiungi_treno_linea)
         self.thread_linea.treno_fallito.connect(self.treno_linea_fallito)
         self.thread_linea.progresso.connect(self.progresso_linea)
         self.thread_linea.finished.connect(self.linea_terminata)
         self.thread_linea.start()
 
-    def aggiungi_treno_linea(self, risultato):
-        numero = risultato["numero"]
-        if risultato.get("da_database"):
-            self.treni_da_database += 1
-        pari = int(numero) % 2 == 0
-        colore = COLORE_PARI if pari else COLORE_DISPARI
-
-        # In legenda una sola voce per direzione e tipo di orario.
-        direzione = "pari" if pari else "dispari"
-        nome_prog = nome_eff = None
-        if direzione not in self.direzioni_in_legenda:
-            self.direzioni_in_legenda.add(direzione)
-            nome_prog = f"Treni {direzione} programmato"
-            nome_eff = f"Treni {direzione} effettivo"
-
+    def disegna_treno_linea(self, risultato):
+        """Disegna un treno sull'intervallo corrente (se lo tocca)."""
+        linea = risultato["linea"]
         disegna_treno(
             self.grafico_linea,
             risultato["fermate"],
             lambda f: self.y_stazioni_linea.get(f.get("id")),
-            colore,
-            numero,
-            nome_prog=nome_prog,
-            nome_eff=nome_eff,
+            LINEE[linea]["colore"],
+            risultato["numero"],
+            intervallo_y=self.intervallo_y_linea,
         )
-        self.grafico_linea.enableAutoRange(axis="x", enable=True)
+
+    def aggiungi_treno_linea(self, risultato):
+        linea = risultato["linea"]
+        self.treni_linee.setdefault(linea, {})[risultato["numero"]] = risultato
+
+        if risultato.get("da_database"):
+            self.treni_da_database += 1
+
+        if linea in self.linee_visualizzate:
+            self.disegna_treno_linea(risultato)
+            self.grafico_linea.enableAutoRange(axis="x", enable=True)
 
     def treno_linea_fallito(self, numero, messaggio):
         self.treni_falliti.append(numero)
         print(f"Treno {numero} non disponibile: {messaggio}")
 
     def progresso_linea(self, fatti, totale):
-        self.stato.setText(
-            f"{self.linea_corrente}: {fatti}/{totale} treni scaricati"
-        )
+        self.stato.setText(f"Scaricamento: {fatti}/{totale} treni")
 
     def linea_terminata(self):
-        for pulsante in self.pulsanti_linea:
-            pulsante.setEnabled(True)
+        for controllo in self.controlli_linee:
+            controllo.setEnabled(True)
 
         testo = (
-            f"{self.linea_corrente}: grafico completato "
-            f"({self.treni_da_database} treni dal database locale)."
+            "Grafico completato "
+            f"({self.treni_da_database} treni dal database locale). "
+            f"{self.nota_asse_linea}"
         )
         if self.treni_falliti:
             testo += (
