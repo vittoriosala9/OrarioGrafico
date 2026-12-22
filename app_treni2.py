@@ -1,9 +1,12 @@
 
 import sys
+import json
+import os
 import requests
 import numpy as np
 
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from PyQt6.QtCore import QThread, pyqtSignal, Qt
@@ -39,6 +42,64 @@ HEADERS = {
 }
 
 ROME_TZ = ZoneInfo("Europe/Rome")
+
+# Archivio locale dei treni arrivati: database/AAAA-MM-GG/<numero>.json
+CARTELLA_DATABASE = Path(__file__).resolve().parent / "database"
+
+
+def cartella_oggi():
+    """Cartella del database per la data odierna (ora italiana)."""
+    oggi = datetime.now(ROME_TZ).strftime("%Y-%m-%d")
+    cartella = CARTELLA_DATABASE / oggi
+    cartella.mkdir(parents=True, exist_ok=True)
+    return cartella
+
+
+def treno_arrivato(dati):
+    """True se il treno ha raggiunto la destinazione.
+
+    Usa il flag 'arrivato' dell'API e, in alternativa, l'orario
+    di arrivo reale all'ultima fermata.
+    """
+    if dati.get("arrivato") is True:
+        return True
+
+    fermate = dati.get("fermate") or []
+    return bool(fermate) and fermate[-1].get("arrivoReale") is not None
+
+
+def leggi_da_database(numero):
+    """Restituisce i dati salvati oggi per il treno, oppure None."""
+    percorso = cartella_oggi() / f"{numero}.json"
+
+    if not percorso.exists():
+        return None
+
+    try:
+        with open(percorso, encoding="utf-8") as file:
+            contenuto = json.load(file)
+        return contenuto["identificativo"], contenuto["dati"]
+    except (OSError, ValueError, KeyError) as exc:
+        # File illeggibile: si ripiega sulla richiesta online.
+        print(f"Database: impossibile leggere {percorso}: {exc}")
+        return None
+
+
+def salva_in_database(numero, identificativo, dati):
+    """Salva la risposta di un treno arrivato a destinazione."""
+    percorso = cartella_oggi() / f"{numero}.json"
+    temporaneo = percorso.with_suffix(".tmp")
+
+    # Scrittura su file temporaneo e poi rinomina, così un file
+    # interrotto a metà non viene mai letto come valido.
+    with open(temporaneo, "w", encoding="utf-8") as file:
+        json.dump(
+            {"identificativo": identificativo, "dati": dati},
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
+    os.replace(temporaneo, percorso)
 
 
 def format_timestamp(timestamp):
@@ -219,12 +280,19 @@ LARGHEZZA_ASSE_STAZIONI = 150
 
 
 def scarica_treno(session, numero):
-    """Interroga ViaggiaTreno e restituisce i dati di un treno.
+    """Restituisce i dati di un treno, dal database locale o online.
 
-    Esegue cercaNumeroTreno (per ricavare stazione di origine e
-    data della corsa) e poi andamentoTreno. Solleva un'eccezione
-    se il treno non viene trovato.
+    Se il treno è già stato salvato oggi viene letto dal file;
+    altrimenti si interroga ViaggiaTreno (cercaNumeroTreno e poi
+    andamentoTreno) e, se il treno è arrivato a destinazione, la
+    risposta viene salvata nel database. Solleva un'eccezione se
+    il treno non viene trovato.
     """
+    locale = leggi_da_database(numero)
+    if locale is not None:
+        identificativo, dati = locale
+        return componi_risultato(numero, identificativo, dati, True)
+
     # 1. Identifica la corsa.
     response = session.get(
         f"{BASE_URL}/cercaNumeroTreno/{numero}",
@@ -260,6 +328,18 @@ def scarica_treno(session, numero):
         raise ValueError(f"Nessun andamento per il treno {numero}.")
 
     dati = response.json()
+    risultato = componi_risultato(numero, identificativo, dati, False)
+
+    if treno_arrivato(dati):
+        try:
+            salva_in_database(numero, identificativo, dati)
+        except OSError as exc:
+            print(f"Database: impossibile salvare il treno {numero}: {exc}")
+
+    return risultato
+
+
+def componi_risultato(numero, identificativo, dati, da_database):
     fermate = estrai_fermate2(dati)
 
     if not fermate:
@@ -270,6 +350,7 @@ def scarica_treno(session, numero):
         "identificativo": identificativo,
         "dati": dati,
         "fermate": fermate,
+        "da_database": da_database,
     }
 
 
@@ -438,6 +519,8 @@ class Finestra(QMainWindow):
             "PyQtGraph - Monitoraggio treni ViaggiaTreno"
         )
         self.resize(1250, 800)
+
+        cartella_oggi()
 
         self.thread = None
         self.thread_linea = None
@@ -680,16 +763,19 @@ class Finestra(QMainWindow):
         origine = identificativo.get("descLocOrig", "")
         numero = identificativo.get("numeroTreno", "")
 
+        provenienza = (
+            "database locale" if risultato.get("da_database")
+            else "ViaggiaTreno"
+        )
         self.stato.setText(
             f"Treno {numero} | Origine: {origine} | "
-            f"Fermate: {len(fermate)}"
+            f"Fermate: {len(fermate)} | Dati da: {provenienza}"
         )
 
         self.aggiorna_tabella(fermate)
         self.aggiorna_grafico_ritardi(fermate)
         self.aggiorna_grafico_orario(fermate, numero)
 
-        import json
         self.output_json.setPlainText(
             json.dumps(dati, indent=2, ensure_ascii=False)
         )
@@ -815,6 +901,7 @@ class Finestra(QMainWindow):
         }
         self.direzioni_in_legenda = set()
         self.treni_falliti = []
+        self.treni_da_database = 0
 
         # Prepara un grafico vuoto con le stazioni della linea.
         self.grafico_linea.clear()
@@ -844,6 +931,8 @@ class Finestra(QMainWindow):
 
     def aggiungi_treno_linea(self, risultato):
         numero = risultato["numero"]
+        if risultato.get("da_database"):
+            self.treni_da_database += 1
         pari = int(numero) % 2 == 0
         colore = COLORE_PARI if pari else COLORE_DISPARI
 
@@ -879,7 +968,10 @@ class Finestra(QMainWindow):
         for pulsante in self.pulsanti_linea:
             pulsante.setEnabled(True)
 
-        testo = f"{self.linea_corrente}: grafico completato."
+        testo = (
+            f"{self.linea_corrente}: grafico completato "
+            f"({self.treni_da_database} treni dal database locale)."
+        )
         if self.treni_falliti:
             testo += (
                 " Treni non disponibili: "

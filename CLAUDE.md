@@ -47,6 +47,10 @@ Campi di ogni fermata: `stazione`, `id`, `progressivo`, `tipoFermata` (`P` parte
 - `OraAxis(pg.AxisItem)`: asse X in **secondi** mostrato come `HH:MM` ora di Roma, tacche su minuti/ore tonde, senza prefisso SI. I millisecondi dell'API vanno divisi per 1000 (`ms_a_secondi`).
 - `Finestra(QMainWindow)`: schede *Grafico X/Y* (demo), *Fermate*, *Grafico ritardi*, *Grafico orario* (solo il treno cercato, ridisegnato a ogni ricerca), *Orario linea*, *JSON*. A destra delle schede (`setCornerWidget`) un pulsante per ogni voce di `LINEE`: avvia `carica_linea()`.
 
+### Database locale
+
+`scarica_treno` cerca prima in `database/AAAA-MM-GG/<numero>.json` (data odierna, ora italiana; cartella creata all'avvio da `cartella_oggi()`). Se il file manca interroga l'API e salva la risposta **solo se il treno è arrivato a destinazione** (`treno_arrivato`: flag `arrivato` dell'API oppure `arrivoReale` sull'ultima fermata). Il file contiene `{"identificativo": ..., "dati": ...}` (risposte grezze di `cercaNumeroTreno` e `andamentoTreno`); la scrittura passa da un `.tmp` + `os.replace`. Il risultato riporta `da_database: True/False`, mostrato nella barra di stato. Vale sia per la ricerca singola sia per le linee. La cartella `database/` è esclusa da git.
+
 ### Aggiungere una linea
 
 Aggiungere una voce a `LINEE` con `treni` (numeri da scaricare) e `stazioni` (lista ordinata di `(codice, nome)`, dall'alto verso il basso nel grafico). Le fermate sono abbinate tramite il **codice stazione** (`id` della fermata, es. `S01511`): le fermate non elencate vengono ignorate. Colore per parità del numero (`COLORE_PARI` / `COLORE_DISPARI`), che di norma corrisponde alla direzione.

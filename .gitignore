@@ -13,3 +13,6 @@ __pycache__/
 # Sistema
 Thumbs.db
 .DS_Store
+
+# Archivio locale dei treni (dati generati a runtime)
+database/
